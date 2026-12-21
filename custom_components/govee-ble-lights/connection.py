@@ -137,10 +137,18 @@ class GoveeConnection:
                         # Real traffic just reset the firmware timer; skip.
                         continue
                     try:
-                        # response=True so a zombie link (device gone, BlueZ
-                        # not yet aware) fails here instead of acking locally.
+                        # Write WITHOUT response. On H601x firmware the 2b11
+                        # control characteristic is write-no-response only, so a
+                        # write-with-response keep-alive is rejected with ATT
+                        # WRITE_NOT_PERMITTED on a perfectly healthy link. The
+                        # old response=True read that as a dead connection and
+                        # dropped the link ~4 s after the last command, so no
+                        # link ever stayed warm and every toggle reconnected
+                        # (group toggles fanned out into 6 contended reconnects).
+                        # The command writes in send() already go out
+                        # write-no-response; keep the keep-alive consistent.
                         await self._client.write_gatt_char(
-                            UUID_CONTROL_CHARACTERISTIC, KEEPALIVE_FRAME, True
+                            UUID_CONTROL_CHARACTERISTIC, KEEPALIVE_FRAME, False
                         )
                     except Exception as err:  # noqa: BLE001
                         _LOGGER.debug("%s: keep-alive failed: %s", self._name, err)

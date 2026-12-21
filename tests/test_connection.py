@@ -130,6 +130,42 @@ async def test_keepalives_flow_while_connection_held():
     await conn.disconnect()
 
 
+async def test_keepalive_written_without_response():
+    # H601x firmware exposes the 2b11 control characteristic as
+    # write-no-response only. A write-with-response keep-alive is rejected
+    # with ATT WRITE_NOT_PERMITTED on a perfectly healthy link; the old code
+    # read that as a dead connection and dropped the link ~4 s after the last
+    # command, so no link ever stayed warm and every toggle reconnected.
+    # Pin every write (commands and keep-alives) to write-no-response.
+    seen: list[tuple[str, bytes, bool]] = []
+
+    class RespClient:
+        is_connected = True
+        disconnected_callback = None
+
+        async def write_gatt_char(self, uuid, data, response=False):
+            seen.append((uuid, bytes(data), response))
+
+        async def disconnect(self):
+            self.is_connected = False
+
+    client = RespClient()
+
+    async def connector(ble_device, disconnected_callback):
+        client.disconnected_callback = disconnected_callback
+        return client
+
+    conn = make_connection(connector, keepalive_interval=0.05, hold_seconds=60.0)
+    await conn.send([POWER_ON])
+    await asyncio.sleep(0.16)
+
+    keepalives = [r for (u, d, r) in seen if d == KEEPALIVE_FRAME]
+    assert keepalives, "expected at least one keep-alive write"
+    assert all(r is False for r in keepalives), "keep-alive must be write-no-response"
+    assert all(r is False for (_, _, r) in seen), "every write must be write-no-response"
+    await conn.disconnect()
+
+
 async def test_idle_connection_released_after_hold_period():
     client = FakeClient()
     connector = make_connector([client])
