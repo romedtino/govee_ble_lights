@@ -4,6 +4,7 @@ import array
 import base64
 import logging
 import re
+from typing import Any
 import bleak_retry_connector
 from bleak import BleakClient
 from homeassistant.components import bluetooth
@@ -38,6 +39,24 @@ SEGMENTED_MODELS = ['H6053', 'H6072', 'H6102', 'H6199']
 # H601 Glide downlights ignore MANUAL (0x02) and segment (0x15) color frames;
 # they speak the alternate RGB dialect 0x0D (verified on-device 2026-09-01).
 ALT_RGB_MODELS = ['H601B', 'H601C', 'H601D']
+
+# Cold group fan-out: the shared adapter serialises page setup, so a light
+# that misses the first page window burns bleak_retry_connector's hardcoded
+# 20 s per-attempt timeout (BLEAK_TIMEOUT) before its internal retry lands --
+# measured group-toggle tails of ~30 s with 6 lights cold (2026-12-20). A
+# solo Govee connect costs 1-4 s, so cap each attempt at 8 s and the retry
+# lands in ~10 s total. establish_connection feeds BLEAK_TIMEOUT straight
+# into client.connect() with no override knob, so cap it in a subclass
+# rather than monkey-patching the module HA's whole Bluetooth stack shares.
+_CONNECT_TIMEOUT = 8.0
+
+
+class _GoveeBleakClient(BleakClient):
+    """BleakClient with a capped per-attempt connect timeout."""
+
+    async def connect(self, **kwargs: Any) -> None:
+        kwargs["timeout"] = min(kwargs.get("timeout", _CONNECT_TIMEOUT), _CONNECT_TIMEOUT)
+        await super().connect(**kwargs)
 
 
 async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, async_add_entities):
@@ -250,7 +269,7 @@ class GoveeBluetoothLight(LightEntity):
 
     async def _connect_client(self, ble_device, disconnected_callback):
         return await bleak_retry_connector.establish_connection(
-            BleakClient, ble_device, self.unique_id,
+            _GoveeBleakClient, ble_device, self.unique_id,
             disconnected_callback=disconnected_callback,
         )
 

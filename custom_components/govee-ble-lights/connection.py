@@ -20,8 +20,9 @@ from .protocol import KEEPALIVE_FRAME, UUID_CONTROL_CHARACTERISTIC
 _LOGGER = logging.getLogger(__name__)
 
 # bleak_retry_connector.establish_connection retries internally (up to 4
-# attempts, 20-60 s each); wrapping it in another retry loop turned an
-# unreachable lamp into a multi-minute service-call hang.
+# attempts, ~8-60 s each; light.py caps the per-attempt timeout); wrapping
+# it in another retry loop turned an unreachable lamp into a multi-minute
+# service-call hang.
 CONNECT_ATTEMPTS = 1
 SEND_ATTEMPTS = 2
 
