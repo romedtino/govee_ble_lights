@@ -9,7 +9,7 @@ import asyncio
 
 import pytest
 
-from gbl.connection import GoveeConnection, GoveeConnectionError
+from gbl.connection import COLD_CONNECT_CONCURRENCY, GoveeConnection, GoveeConnectionError
 from gbl.protocol import KEEPALIVE_FRAME, UUID_CONTROL_CHARACTERISTIC
 
 POWER_ON = bytes([0x33, 0x01, 0x01] + [0x00] * 16 + [0x33])
@@ -231,3 +231,70 @@ async def test_stale_disconnect_callback_does_not_clobber_new_client():
     first.drop_from_remote()             # late callback from superseded client
     assert conn.connected is True
     await conn.disconnect()
+
+
+async def test_cold_connects_are_throttled_by_shared_gate():
+    # HA's light group fans out in parallel: six cold lights all start
+    # paging at t=0 and share the per-attempt connect cap, so their
+    # timeouts fire in lockstep and the retries re-collide in synchronized
+    # batches (measured cold group-toggle tails of 25-72 s, 2026-12-20).
+    # The shared gate caps in-flight cold connects across all instances so
+    # pages land in clean waves instead of one contended batch.
+    in_flight = 0
+    peak = 0
+    release = asyncio.Event()
+
+    async def slow_connector(ble_device, disconnected_callback):
+        nonlocal in_flight, peak
+        in_flight += 1
+        peak = max(peak, in_flight)
+        await release.wait()
+        in_flight -= 1
+        client = FakeClient()
+        client.disconnected_callback = disconnected_callback
+        return client
+
+    # One more connection than the gate allows: the extra must queue.
+    conns = [make_connection(slow_connector) for _ in range(COLD_CONNECT_CONCURRENCY + 1)]
+    tasks = [asyncio.create_task(c.send([POWER_ON])) for c in conns]
+    await asyncio.sleep(0.05)
+    assert peak == COLD_CONNECT_CONCURRENCY, "gate must cap concurrent cold connects"
+
+    release.set()
+    await asyncio.gather(*tasks)
+    assert peak == COLD_CONNECT_CONCURRENCY
+    for c in conns:
+        assert c.connected
+        await c.disconnect()
+
+
+async def test_warm_write_bypasses_the_connect_gate():
+    # Toggling a room again inside the hold window must stay instant:
+    # writes on a held connection never queue behind the cold-connect
+    # gate, even when the gate is fully occupied by other lights.
+    warm_client = FakeClient()
+    warm = make_connection(make_connector([warm_client]))
+    await warm.send([POWER_ON])  # establish + hold the connection
+
+    # Now exhaust the shared gate with blocking cold connects.
+    release = asyncio.Event()
+
+    async def blocking_connector(ble_device, disconnected_callback):
+        await release.wait()
+        client = FakeClient()
+        client.disconnected_callback = disconnected_callback
+        return client
+
+    blockers = [make_connection(blocking_connector) for _ in range(COLD_CONNECT_CONCURRENCY)]
+    tasks = [asyncio.create_task(c.send([POWER_ON])) for c in blockers]
+    await asyncio.sleep(0.05)  # gate now fully occupied
+
+    # The warm write must land without waiting for a gate slot.
+    await asyncio.wait_for(warm.send([POWER_OFF]), timeout=1.0)
+    assert warm_client.control_writes() == [POWER_ON, POWER_OFF]
+
+    release.set()
+    await asyncio.gather(*tasks)
+    await warm.disconnect()
+    for c in blockers:
+        await c.disconnect()

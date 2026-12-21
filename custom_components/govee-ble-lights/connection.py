@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import weakref
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -25,6 +26,38 @@ _LOGGER = logging.getLogger(__name__)
 # service-call hang.
 CONNECT_ATTEMPTS = 1
 SEND_ATTEMPTS = 2
+
+# Cold fan-out collision control.
+#
+# HA's light group fans out to every member in parallel: with six cold
+# lights, all six start paging at t=0 against the same adapter and share
+# the same per-attempt connect cap, so their timeouts fire in lockstep and
+# the retries re-collide in synchronized batches -- measured cold
+# group-toggle tails of 25-72 s with members flipping within milliseconds
+# of each other (2026-12-20). A solo Govee connect costs 1-4 s, so cap how
+# many cold connects may be in flight across all lights: every page gets a
+# clean window, the timeouts desynchronize, and lights land in successive
+# waves instead of one contended batch. Each BLE light is its own config
+# entry, so the gate lives at module level; warm writes on held
+# connections never touch it.
+COLD_CONNECT_CONCURRENCY = 3
+
+_connect_gates: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
+
+def _connect_gate() -> asyncio.Semaphore:
+    """The shared cold-connect gate for the running event loop.
+
+    HA runs one loop for its lifetime; tests may run several, so gates are
+    keyed by loop and held weakly to avoid pinning dead loops.
+    """
+    loop = asyncio.get_running_loop()
+    gate = _connect_gates.get(loop)
+    if gate is None:
+        gate = asyncio.Semaphore(COLD_CONNECT_CONCURRENCY)
+        _connect_gates[loop] = gate
+    return gate
+
 
 Connector = Callable[[Any, Callable[[Any], None]], Awaitable[Any]]
 
@@ -46,7 +79,13 @@ class GoveeConnection:
         name: str,
         connector: Connector,
         keepalive_interval: float = 4.0,
-        hold_seconds: float = 15.0,
+        # 5 min hold: with the write-no-response keep-alive (v0.2.4.2) the
+        # link genuinely stays warm for the whole window, so toggles inside
+        # it are instant warm writes instead of cold pages. The old 15 s
+        # hold (v0.2.4.1) was based on "firmware drops idle clients after
+        # ~10 s anyway" -- that drop was the rejected keep-alive, not an
+        # idle timeout. Idle links still release so slots come back.
+        hold_seconds: float = 300.0,
         connect_retry_delay: float = 0.5,
     ) -> None:
         self._get_ble_device = get_ble_device
@@ -120,7 +159,12 @@ class GoveeConnection:
         last_error: Exception | None = None
         for _ in range(CONNECT_ATTEMPTS):
             try:
-                self._client = await self._connector(self._get_ble_device(), self._handle_disconnect)
+                # Gate the cold page so a parallel group fan-out cannot put
+                # six lights on the adapter at once (see COLD_CONNECT_CONCURRENCY).
+                async with _connect_gate():
+                    self._client = await self._connector(
+                        self._get_ble_device(), self._handle_disconnect
+                    )
                 break
             except Exception as err:  # noqa: BLE001
                 last_error = err
