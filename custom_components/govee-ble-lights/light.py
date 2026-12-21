@@ -360,4 +360,9 @@ class GoveeBluetoothLight(LightEntity):
         try:
             await self._connection.send(commands)
         except GoveeConnectionError as err:
-            raise HomeAssistantError(f"{self._attr_name}: {err}") from err
+            # connection.py already prefixes every GoveeConnectionError with
+            # the device name (it is constructed with name=self._attr_name),
+            # so re-prefixing here doubled it: "Govee H601C 001A: Govee
+            # H601C 001A: send failed after reconnect" in every service-call
+            # 500 during the 2026-12-21 forensics.
+            raise HomeAssistantError(str(err)) from err
