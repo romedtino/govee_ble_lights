@@ -211,15 +211,29 @@ async def test_remote_disconnect_then_next_send_reconnects():
     await conn.disconnect()
 
 
-async def test_send_after_disconnect_raises_closed():
-    client = FakeClient()
-    connector = make_connector([client, FakeClient()])
-    conn = make_connection(connector)
+async def test_send_after_disconnect_reopens_the_link():
+    # HA calls async_will_remove_from_hass (-> disconnect) when an entity
+    # is removed and re-added on the same object -- the entity_id-change
+    # re-add path (a device rename regenerating entity ids; 2026-12-21 all
+    # seven new lights 500'd on their first toggle). A re-added entity must
+    # not fail every command forever: send() reopens the held link.
+    first, second = FakeClient(), FakeClient()
+    connector = make_connector([first, second])
+    conn = make_connection(connector, keepalive_interval=0.05, hold_seconds=60.0)
+
     await conn.send([POWER_ON])
     await conn.disconnect()
-    with pytest.raises(GoveeConnectionError):
-        await conn.send([POWER_OFF])
-    assert connector.calls == 1
+    assert conn.connected is False
+
+    await conn.send([POWER_OFF])
+
+    assert connector.calls == 2
+    assert second.control_writes() == [POWER_OFF]
+
+    # The keep-alive task must restart on the reopened link.
+    await asyncio.sleep(0.24)
+    assert second.keepalive_writes()
+    await conn.disconnect()
 
 
 async def test_stale_disconnect_callback_does_not_clobber_new_client():

@@ -67,7 +67,7 @@ class GoveeConnectionError(Exception):
 
 
 class GoveeConnectionClosed(GoveeConnectionError):
-    """The connection was released permanently (disconnect()); never retried."""
+    """The connection was closed while a send was already in flight."""
 
 
 class GoveeConnection:
@@ -111,7 +111,18 @@ class GoveeConnection:
         """Write control frames, connecting or reconnecting as needed."""
         async with self._lock:
             if self._closed:
-                raise GoveeConnectionClosed(f"{self._name}: connection closed")
+                # disconnect() runs from async_will_remove_from_hass, which
+                # HA also calls when an entity is removed and re-added on
+                # the same object: the entity_id-change re-add path (HA
+                # 2026.12 `_async_readd_on_entity_id_change`, triggered by
+                # a device rename regenerating entity ids) force-removes
+                # the entity, then re-adds the very same object. A send()
+                # means the entity is dispatchable again, so reopen the
+                # link instead of failing every command forever -- seven
+                # lights 500'd on their first toggle this way on
+                # 2026-12-21.
+                _LOGGER.info("%s: reopening connection after disconnect", self._name)
+                self._closed = False
             last_error: Exception | None = None
             for attempt in range(SEND_ATTEMPTS):
                 try:
@@ -144,7 +155,12 @@ class GoveeConnection:
             raise GoveeConnectionError(f"{self._name}: send failed after reconnect") from last_error
 
     async def disconnect(self) -> None:
-        """Release the connection permanently and stop the keep-alive task."""
+        """Release the connection and stop the keep-alive task.
+
+        A later send() reopens the link: HA calls this from
+        async_will_remove_from_hass even when an entity is only removed
+        and re-added on the same object (entity_id-change re-add path).
+        """
         self._closed = True
         task = self._maintain_task
         self._maintain_task = None
