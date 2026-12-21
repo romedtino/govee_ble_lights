@@ -32,6 +32,10 @@ class GoveeConnectionError(Exception):
     """Connecting to or writing to the device failed after retries."""
 
 
+class GoveeConnectionClosed(GoveeConnectionError):
+    """The connection was released permanently (disconnect()); never retried."""
+
+
 class GoveeConnection:
     """Owns the BLE client lifecycle for a single device."""
 
@@ -42,12 +46,14 @@ class GoveeConnection:
         connector: Connector,
         keepalive_interval: float = 4.0,
         hold_seconds: float = 15.0,
+        connect_retry_delay: float = 0.5,
     ) -> None:
         self._get_ble_device = get_ble_device
         self._name = name
         self._connector = connector
         self._keepalive_interval = keepalive_interval
         self._hold_seconds = hold_seconds
+        self._connect_retry_delay = connect_retry_delay
         self._client: Any = None
         self._lock = asyncio.Lock()
         self._maintain_task: asyncio.Task | None = None
@@ -62,7 +68,7 @@ class GoveeConnection:
         """Write control frames, connecting or reconnecting as needed."""
         async with self._lock:
             if self._closed:
-                raise GoveeConnectionError(f"{self._name}: connection closed")
+                raise GoveeConnectionClosed(f"{self._name}: connection closed")
             last_error: Exception | None = None
             for attempt in range(SEND_ATTEMPTS):
                 try:
@@ -71,8 +77,23 @@ class GoveeConnection:
                         await client.write_gatt_char(UUID_CONTROL_CHARACTERISTIC, frame, False)
                     self._touch()
                     return
-                except GoveeConnectionError:
+                except GoveeConnectionClosed:
                     raise
+                except GoveeConnectionError as err:
+                    # A failed connect is transient -- adapter contention
+                    # while a cold group fan-out reconnects several lights
+                    # at once, or firmware refusing a reused slot. The old
+                    # code re-raised here and dropped the command: LR2
+                    # missed a cold group toggle-off this way (2026-12-20).
+                    # Retry like a failed write, after a short breather so
+                    # the contended adapter stack can settle.
+                    last_error = err
+                    _LOGGER.debug(
+                        "%s: connect failed (attempt %d): %s", self._name, attempt + 1, err
+                    )
+                    await self._drop_client()
+                    if attempt + 1 < SEND_ATTEMPTS:
+                        await asyncio.sleep(self._connect_retry_delay)
                 except Exception as err:  # noqa: BLE001 - any BLE failure triggers one reconnect
                     last_error = err
                     _LOGGER.debug("%s: write failed (attempt %d): %s", self._name, attempt + 1, err)
@@ -91,7 +112,7 @@ class GoveeConnection:
 
     async def _ensure_connected(self) -> Any:
         if self._closed:
-            raise GoveeConnectionError(f"{self._name}: connection closed")
+            raise GoveeConnectionClosed(f"{self._name}: connection closed")
         if self.connected:
             self._touch()
             return self._client

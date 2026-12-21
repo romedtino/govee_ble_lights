@@ -112,10 +112,26 @@ async def test_write_failure_reconnects_and_retries():
 
 async def test_connect_failure_raises_instead_of_returning_none():
     connector = make_connector([], fail_connects=99)
-    conn = make_connection(connector)
+    conn = make_connection(connector, connect_retry_delay=0.0)
 
     with pytest.raises(GoveeConnectionError):
         await conn.send([POWER_ON])
+
+
+async def test_connect_failure_is_retried_not_dropped():
+    # A cold group fan-out can fail a connect on adapter contention (or
+    # firmware refusing a reused slot). The command must be retried, not
+    # dropped: send() used to re-raised connect errors immediately, and
+    # LR2 missed a cold group toggle-off this way on 2026-12-20.
+    first, second = FakeClient(), FakeClient()
+    connector = make_connector([first, second], fail_connects=1)
+    conn = make_connection(connector, connect_retry_delay=0.0)
+
+    await conn.send([POWER_ON])
+
+    assert connector.calls == 2
+    assert first.control_writes() == [POWER_ON]
+    await conn.disconnect()
 
 
 async def test_keepalives_flow_while_connection_held():
