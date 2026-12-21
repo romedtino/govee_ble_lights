@@ -79,13 +79,16 @@ class GoveeConnection:
         name: str,
         connector: Connector,
         keepalive_interval: float = 4.0,
-        # 5 min hold: with the write-no-response keep-alive (v0.2.4.2) the
-        # link genuinely stays warm for the whole window, so toggles inside
-        # it are instant warm writes instead of cold pages. The old 15 s
-        # hold (v0.2.4.1) was based on "firmware drops idle clients after
-        # ~10 s anyway" -- that drop was the rejected keep-alive, not an
-        # idle timeout. Idle links still release so slots come back.
-        hold_seconds: float = 300.0,
+        # 24 h hold (keep-warm): with the write-no-response keep-alive
+        # (v0.2.4.2) the link genuinely stays warm for the whole window, so
+        # any toggle after <24 h idle is an instant warm write instead of a
+        # 1-4 s cold page. A wall-switched-off light is BLE-dead: its
+        # keep-alive fails within ~4-8 s and _maintain releases the slot by
+        # itself, so a long hold never pins a dead link. The 24 h ceiling
+        # still releases lights untouched for a day. After an HA restart no
+        # link is cached, so the first fan-out is cold and stays gated by
+        # COLD_CONNECT_CONCURRENCY.
+        hold_seconds: float = 86400.0,
         connect_retry_delay: float = 0.5,
     ) -> None:
         self._get_ble_device = get_ble_device
